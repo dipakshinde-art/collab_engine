@@ -1,0 +1,6 @@
+{
+  "name": "shared",
+  "version": "1.0.0",
+  "description": "Shared OT core — used by both client and server",
+  "main": "ot/index.js"
+}

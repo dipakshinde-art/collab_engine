@@ -1,0 +1,62 @@
+1. Start the backend — open a terminal in server/:
+
+cd real-time-collab-engine/server
+npm run dev
+Server runs on http://localhost:5000
+
+2. Start the frontend — open another terminal in client/:
+
+cd real-time-collab-engine/client
+npm run dev
+React app runs on http://localhost:5173
+
+Or run both with one command from the root:
+
+cd real-time-collab-engine
+npm install -D concurrently   # one-time
+npm run dev
+
+
+================================================================================
+WHY IS THERE A package.json AND lock FILE OUTSIDE client/ AND server/?
+================================================================================
+
+That is intentional — this project uses a MONOREPO (npm workspaces) setup.
+
+FOLDER STRUCTURE:
+  real-time-collab-engine/
+  ├── package.json          <- root: declares workspaces, shared dev scripts
+  ├── package-lock.json     <- ONE lock file for the entire repo
+  ├── node_modules/         <- ONE shared node_modules for the whole repo
+  ├── client/
+  │   └── package.json      <- client-specific deps (react, vite, slate...)
+  ├── server/
+  │   └── package.json      <- server-specific deps (express, mongoose...)
+  └── shared/
+      └── package.json      <- shared OT module
+
+The root package.json has:
+  "workspaces": ["client", "server", "shared"]
+
+This tells npm: "these three folders are packages — hoist their dependencies
+into a single shared node_modules at the root."
+
+WHY THIS IS BETTER THAN 3 SEPARATE REPOS:
+
+  Problem               Without workspaces              With workspaces
+  ──────────────────────────────────────────────────────────────────────
+  Running client+server Two terminals, two installs      npm run dev at root
+  Sharing shared/ot/    Copy-paste or publish to npm     import from 'shared'
+  Lock file             3 separate lock files, can drift One lock file
+  node_modules          Duplicated packages 3x           Deduped, installed once
+
+THE lock FILE OUTSIDE IS CORRECT:
+  package-lock.json always lives next to the package.json that owns it.
+  Since the root package.json manages all installs, the lock file is at
+  the root. There is no lock file inside client/ or server/ — and there
+  should not be.
+
+IMPORTANT:
+  Always run "npm install" from the ROOT directory, not from inside
+  client/ or server/. Running it inside those folders creates a separate,
+  conflicting node_modules there.

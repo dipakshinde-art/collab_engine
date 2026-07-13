@@ -1,0 +1,706 @@
+================================================================================
+          REAL-TIME COLLABORATIVE SYNC ENGINE — PROJECT 04 (ADVANCED)
+       The backend behind Google Docs-style live editing — built from first principles
+================================================================================
+
+DIFFICULTY  : ●●●●○  (Advanced)
+CATEGORY    : Backend Mastery — Project 4 of 5
+INSPIRATION : Google Docs / Liveblocks / Firepad — but built WITHOUT pre-built CRDT libs
+
+────────────────────────────────────────────────────────────────────────────────
+  SECTION 01 — WHAT MAKES THIS PROJECT UNIQUE
+────────────────────────────────────────────────────────────────────────────────
+
+Most developers consume sync engines (Firebase, Liveblocks) without understanding
+HOW concurrent edits are merged without conflict. In this project you implement the
+conflict-resolution logic yourself — either Operational Transformation (OT) or a
+hand-rolled CRDT. This is one of the most respected, least-attempted backend skills
+in the industry. Cracking this makes you dangerous in distributed systems interviews.
+
+────────────────────────────────────────────────────────────────────────────────
+  SECTION 02 — CORE REQUIREMENTS (from the project brief)
+────────────────────────────────────────────────────────────────────────────────
+
+[01] Multiple clients can edit the SAME shared document concurrently and converge
+     to an identical final state.
+
+[02] Implement conflict resolution yourself — either OT or a CRDT.
+     ⚠ NO pre-built CRDT library allowed.
+
+[03] Edits made offline must merge correctly once a client reconnects,
+     without overwriting others' changes.
+
+[04] Maintain full edit history and support reverting the document to any
+     earlier point in time (like Git for documents).
+
+[05] Broadcast live changes to all connected clients with sub-second propagation.
+
+[06] Prove convergence formally — write a test that applies the same set of
+     edits in different orders and asserts identical final state.
+
+[07] Handle a client disconnect/reconnect mid-edit without data loss or duplication.
+
+STRETCH GOALS:
+  ★  Extend beyond plain text to structured documents (nested lists / spreadsheet grid)
+  ★  Add presence indicators — who's online, where their cursor is
+
+────────────────────────────────────────────────────────────────────────────────
+  SECTION 03 — TECH STACK DECISION
+────────────────────────────────────────────────────────────────────────────────
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        PRIMARY RECOMMENDED STACK                            │
+│                    (MERN — what you asked for, solid choice)                │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+  FRONTEND  →  React 18 (with TypeScript)
+  ───────────────────────────────────────
+  WHY:  Component model maps perfectly to document/cursor/presence state.
+        React's reconciler mindset mirrors how OT patches work.
+        Huge ecosystem — Slate.js, ProseMirror bindings, Quill wrappers.
+
+  KEY LIBRARIES:
+  - Slate.js or TipTap   → rich text editor that you can hook your OT/CRDT into
+  - Zustand or Redux     → client-side document state management
+  - Socket.IO-client     → real-time event handling
+  - React Router v6      → document routing (/doc/:id)
+
+
+  BACKEND  →  Node.js + Express + Socket.IO
+  ──────────────────────────────────────────
+  WHY:  Node's event-loop is built for high-concurrency I/O — perfect for
+        broadcasting edits to many clients simultaneously. Socket.IO gives
+        you rooms, namespaces, reconnect logic out of the box. JavaScript
+        on both sides means you can share your OT/CRDT core logic as a
+        shared module (monorepo advantage).
+
+  KEY LIBRARIES:
+  - Express              → REST API (document CRUD, user auth, history)
+  - Socket.IO            → WebSocket server with fallback transport
+  - jsonwebtoken         → JWT-based auth
+  - bcryptjs             → password hashing
+  - mongoose             → MongoDB ODM
+
+
+  DATABASE  →  MongoDB (Atlas or local)
+  ──────────────────────────────────────
+  WHY:  Documents are naturally JSON — storing a collaborative document as a
+        nested JSON object is idiomatic in Mongo. Edit operations are also
+        JSON blobs. No rigid schema means your document structure can evolve.
+        Atlas provides free tier + Change Streams (for multi-server broadcast).
+
+  COLLECTIONS YOU WILL NEED:
+  - users            → auth, sessions, online status
+  - documents        → content snapshot (latest converged state)
+  - operations       → full operation log (your "git history")
+  - presence         → cursor positions, selection ranges (TTL index)
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                    ALTERNATIVE STACKS (for your reference)                  │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+  ALTERNATIVE A — PostgreSQL instead of MongoDB
+  ─────────────────────────────────────────────
+  WHEN TO USE  : If you want ACID guarantees on your operation log, or plan
+                 to build the spreadsheet stretch goal (tabular data fits SQL better).
+  TRADE-OFF    : Slightly more boilerplate; JSON columns work but feel less natural.
+  ORM          : Prisma (modern, typed) or Sequelize
+
+  ALTERNATIVE B — Redis for Presence + Pub/Sub
+  ─────────────────────────────────────────────
+  ADD ON TOP OF MongoDB — do not replace it.
+  WHEN TO USE  : Once you add multiple Node instances behind a load balancer.
+                 Redis Pub/Sub syncs Socket.IO rooms across servers.
+                 Redis TTL keys are perfect for "online presence" (auto-expire).
+  LIBRARY      : ioredis + socket.io-redis adapter
+
+  ALTERNATIVE C — Go (Golang) as the backend
+  ────────────────────────────────────────────
+  WHEN TO USE  : If raw throughput matters (1M+ concurrent docs).
+                 Go goroutines handle concurrency more efficiently than Node.
+  TRADE-OFF    : Lose the shared JS logic between front and back. More setup.
+  LIBRARY      : gorilla/websocket
+
+  ALTERNATIVE D — Yjs (if you drop the "no pre-built" rule later)
+  ─────────────────────────────────────────────────────────────────
+  Yjs is the gold-standard open-source CRDT library.
+  Great for production. Bad for learning — it hides all the interesting logic.
+  Stick with your hand-rolled approach for this project.
+
+  ✅  VERDICT: MERN (React + Node + MongoDB) is the right call for this project.
+      It lets you focus on the hard part (OT/CRDT logic) without fighting your tooling.
+
+────────────────────────────────────────────────────────────────────────────────
+  SECTION 04 — SYSTEM ARCHITECTURE OVERVIEW
+────────────────────────────────────────────────────────────────────────────────
+
+                        ┌─────────────────────────────┐
+                        │      React Client (Browser) │
+                        │  ┌─────────────────────────┐│
+                        │  │   Slate.js / TipTap     ││  ← User types here
+                        │  │   Editor Component      ││
+                        │  └────────────┬────────────┘│
+                        │               │ Local OT     │
+                        │  ┌────────────▼────────────┐│
+                        │  │  Client OT Engine       ││  ← Transform ops before send
+                        │  │  (shared core module)   ││
+                        │  └────────────┬────────────┘│
+                        │               │ Socket.IO    │
+                        └───────────────┼─────────────┘
+                                        │ WebSocket
+                        ┌───────────────▼─────────────┐
+                        │     Node.js + Socket.IO     │
+                        │         Server               │
+                        │  ┌─────────────────────────┐│
+                        │  │  Server OT Engine       ││  ← Authoritative transform
+                        │  └────────────┬────────────┘│
+                        │  ┌────────────▼────────────┐│
+                        │  │  Document Room Manager  ││  ← Manages per-doc rooms
+                        │  └────────────┬────────────┘│
+                        │  ┌────────────▼────────────┐│
+                        │  │  REST API (Express)     ││  ← CRUD, history, auth
+                        │  └────────────┬────────────┘│
+                        └───────────────┼─────────────┘
+                                        │
+                        ┌───────────────▼─────────────┐
+                        │         MongoDB              │
+                        │  users | documents |         │
+                        │  operations | presence       │
+                        └─────────────────────────────┘
+
+────────────────────────────────────────────────────────────────────────────────
+  SECTION 05 — STEP-BY-STEP PROJECT BUILD PLAN
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────
+  PHASE 1 — PROJECT SETUP & SCAFFOLDING
+  Estimated Time: 1–2 hours
+────────────────────────────────────────────
+
+STEP 1.1 — Initialize Monorepo
+  mkdir real-time-collab-engine
+  cd real-time-collab-engine
+  mkdir client server shared
+  git init
+
+STEP 1.2 — Backend Bootstrap
+  cd server
+  npm init -y
+  npm install express socket.io mongoose jsonwebtoken bcryptjs cors dotenv
+  npm install -D nodemon
+  Create folder structure:
+    server/
+    ├── src/
+    │   ├── index.js          ← entry point
+    │   ├── config/
+    │   │   └── db.js         ← MongoDB connection
+    │   ├── models/
+    │   │   ├── User.js
+    │   │   ├── Document.js
+    │   │   └── Operation.js
+    │   ├── routes/
+    │   │   ├── auth.js
+    │   │   └── documents.js
+    │   ├── sockets/
+    │   │   └── docSocket.js  ← Socket.IO event handlers
+    │   └── ot/
+    │       └── engine.js     ← YOUR OT/CRDT logic lives here
+
+STEP 1.3 — Frontend Bootstrap
+  cd ../client
+  npx create-react-app . --template typescript
+    OR
+  npm create vite@latest . -- --template react-ts  (faster, recommended)
+  npm install socket.io-client slate slate-react slate-history
+  npm install axios react-router-dom zustand
+  Create folder structure:
+    client/src/
+    ├── components/
+    │   ├── Editor.tsx        ← Slate editor wrapper
+    │   ├── DocumentList.tsx
+    │   └── Presence.tsx      ← cursor indicators (stretch)
+    ├── hooks/
+    │   ├── useSocket.ts
+    │   └── useDocument.ts
+    ├── store/
+    │   └── documentStore.ts  ← Zustand state
+    ├── ot/
+    │   └── client.ts         ← Client-side OT (mirrors server shared module)
+    └── pages/
+        ├── Home.tsx
+        ├── Login.tsx
+        └── Document.tsx
+
+STEP 1.4 — Shared OT Module (most important)
+  cd ../shared
+  npm init -y
+  Create:
+    shared/
+    └── ot/
+        ├── operations.js     ← Operation type definitions
+        ├── transform.js      ← The core OT transform function
+        └── apply.js          ← Apply an operation to a document state
+
+────────────────────────────────────────────
+  PHASE 2 — CORE DATA MODELS
+  Estimated Time: 2–3 hours
+────────────────────────────────────────────
+
+STEP 2.1 — MongoDB Schemas
+
+  User Schema:
+    - _id, email, passwordHash, displayName, createdAt
+
+  Document Schema:
+    - _id
+    - title           String
+    - content         String (latest converged plain text state)
+    - revision        Number  ← monotonically increasing version counter
+    - owner           ref: User
+    - collaborators   [ref: User]
+    - createdAt, updatedAt
+
+  Operation Schema (the edit history / audit log):
+    - _id
+    - documentId      ref: Document
+    - userId          ref: User
+    - revision        Number  ← which revision this op was applied to
+    - type            "insert" | "delete" | "retain"
+    - position        Number  ← character index
+    - content         String  ← text inserted (for insert ops)
+    - length          Number  ← chars deleted (for delete ops)
+    - timestamp       Date
+    - isTransformed   Boolean ← was this op server-transformed before applying?
+
+  Presence Schema (TTL — auto-expires after 30s):
+    - documentId
+    - userId
+    - displayName
+    - cursorPosition  Number
+    - selectionRange  { start, end }
+    - color           String (random per session)
+    - lastSeen        Date (TTL index on this field)
+
+STEP 2.2 — Create TTL index on Presence collection:
+  db.presences.createIndex({ "lastSeen": 1 }, { expireAfterSeconds: 30 })
+
+────────────────────────────────────────────
+  PHASE 3 — AUTH SYSTEM (REST)
+  Estimated Time: 2–3 hours
+────────────────────────────────────────────
+
+STEP 3.1 — POST /api/auth/register
+  - Validate email + password
+  - Hash password with bcrypt (saltRounds: 12)
+  - Create User document
+  - Return JWT token
+
+STEP 3.2 — POST /api/auth/login
+  - Find user by email
+  - Compare password hash
+  - Return signed JWT
+
+STEP 3.3 — Auth Middleware
+  - Verify JWT on every protected route
+  - Attach req.user to request
+  - Also verify JWT on Socket.IO handshake (pass token in auth header)
+
+STEP 3.4 — React Auth Flow
+  - Login / Register pages
+  - Store JWT in localStorage
+  - Axios interceptor attaches token to every request
+  - Protected route wrapper component
+
+────────────────────────────────────────────
+  PHASE 4 — DOCUMENT CRUD (REST)
+  Estimated Time: 2–3 hours
+────────────────────────────────────────────
+
+STEP 4.1 — GET /api/documents
+  - Return all documents where user is owner or collaborator
+
+STEP 4.2 — POST /api/documents
+  - Create new document with empty content, revision: 0
+  - Return document with initial snapshot
+
+STEP 4.3 — GET /api/documents/:id
+  - Return document + collaborators
+  - If user not owner/collaborator → 403 Forbidden
+
+STEP 4.4 — GET /api/documents/:id/history
+  - Return paginated Operation log for a document
+  - Supports ?revision=N to get snapshot at any point (for revert feature)
+
+STEP 4.5 — POST /api/documents/:id/revert
+  - Accept target revision number
+  - Replay operations from 0 → target to rebuild document state
+  - Save new snapshot, bump revision
+  - Broadcast a "revert" event over Socket.IO to all connected clients
+
+────────────────────────────────────────────
+  PHASE 5 — THE OT ENGINE (the hard, important part)
+  Estimated Time: 4–6 hours
+────────────────────────────────────────────
+
+THEORY OVERVIEW — Operational Transformation
+  Every edit is an "Operation" object: { type, position, content/length, revision }
+  When Client A and Client B both edit at revision 5, you get two ops that
+  conflict. OT solves this by TRANSFORMING one op against the other so they
+  can both be applied and produce the same result regardless of order.
+
+  Client sends:  op_A (based on revision 5)
+  Server has:    op_B (already applied at revision 5, now at revision 6)
+  Server runs:   op_A' = transform(op_A, op_B)  → apply op_A' at revision 6
+  Server sends:  op_B back to Client A
+  Client runs:   op_B' = transform(op_B, op_A)  → apply op_B' at revision 5+1
+
+  If transform() is correct, both sides converge to the same string. ✓
+
+STEP 5.1 — Define Operation Types in shared/ot/operations.js
+  {
+    type: "insert",
+    position: 5,
+    content: "hello",
+    revision: 3,
+    userId: "abc123"
+  }
+  {
+    type: "delete",
+    position: 5,
+    length: 3,
+    revision: 3,
+    userId: "abc123"
+  }
+
+STEP 5.2 — Implement transform() in shared/ot/transform.js
+  This is the core algorithm. Key cases:
+
+  transform(op1, op2):  ← both ops are based on same revision
+
+  Case: insert vs insert
+    if op2.position <= op1.position:
+      op1.position += op2.content.length  (shift right)
+    return op1 (unchanged otherwise)
+
+  Case: insert vs delete
+    if op2.position < op1.position:
+      if op2.position + op2.length <= op1.position:
+        op1.position -= op2.length       (shift left)
+      else:
+        op1.position = op2.position      (insertion point collapsed into deletion)
+    return op1
+
+  Case: delete vs insert
+    if op2.position <= op1.position:
+      op1.position += op2.content.length
+    return op1
+
+  Case: delete vs delete
+    Handle overlap, partial overlap, and non-overlapping cases.
+    This is the trickiest case — draw it on paper first.
+
+STEP 5.3 — Implement apply() in shared/ot/apply.js
+  apply(documentContent, operation):
+    if op.type === "insert":
+      return content.slice(0, op.position) + op.content + content.slice(op.position)
+    if op.type === "delete":
+      return content.slice(0, op.position) + content.slice(op.position + op.length)
+
+STEP 5.4 — Server OT Engine (server/src/ot/engine.js)
+  The server is the single source of truth. Algorithm:
+
+  receiveOperation(docId, incomingOp):
+    1. Load document from MongoDB → get current revision + content
+    2. Load all operations with revision >= incomingOp.revision
+       (these are ops the client hasn't seen yet)
+    3. For each concurrent op:
+         incomingOp = transform(incomingOp, concurrentOp)
+    4. apply(document.content, incomingOp) → newContent
+    5. Save newContent + increment revision
+    6. Save Operation to MongoDB (for history)
+    7. Broadcast transformed op to all OTHER clients in the room
+
+STEP 5.5 — Client OT Engine (client/src/ot/client.ts)
+  Client state machine (3 states):
+
+  SYNCHRONIZED  → client has all server ops, idle
+  PENDING       → client sent an op, waiting for server ack
+  BUFFERING     → client sent op AND typed more while waiting
+
+  On user edit:
+    if state === SYNCHRONIZED:
+      send op, transition to PENDING
+    else:
+      buffer the op, transition to BUFFERING
+
+  On server ack:
+    if state === PENDING:
+      apply buffered ops (if any) as one composed op, send it
+      transition to SYNCHRONIZED (or PENDING again)
+
+  On server broadcast (other user's op):
+    transform all local pending/buffered ops against the incoming op
+    apply transformed incoming op to local document
+
+────────────────────────────────────────────
+  PHASE 6 — WEBSOCKET REAL-TIME LAYER
+  Estimated Time: 3–4 hours
+────────────────────────────────────────────
+
+STEP 6.1 — Socket.IO Server Setup
+  const io = new Server(httpServer, { cors: { origin: "http://localhost:3000" } })
+  io.use(authMiddleware)  ← verify JWT on every socket connection
+
+STEP 6.2 — Document Room Events
+
+  CLIENT → SERVER events:
+  ┌─────────────────────────────────────────────────────────────────┐
+  │ "join-document"     { documentId }                             │
+  │   → joins Socket.IO room, sends current doc snapshot back      │
+  │   → broadcasts "user-joined" to room                           │
+  │                                                                 │
+  │ "operation"         { documentId, op }                         │
+  │   → runs server OT engine                                       │
+  │   → acks with { revision, transformedOp } back to sender       │
+  │   → broadcasts transformed op to rest of room                  │
+  │                                                                 │
+  │ "cursor-update"     { documentId, position, selectionRange }   │
+  │   → upserts Presence document (resets TTL)                     │
+  │   → broadcasts to room (excluding sender)                      │
+  │                                                                 │
+  │ "leave-document"    { documentId }                             │
+  │   → leaves room, deletes Presence doc                          │
+  └─────────────────────────────────────────────────────────────────┘
+
+  SERVER → CLIENT events:
+  ┌─────────────────────────────────────────────────────────────────┐
+  │ "document-snapshot" { content, revision, collaborators }       │
+  │ "remote-operation"  { op, revision, userId }                   │
+  │ "user-joined"       { userId, displayName, color }             │
+  │ "user-left"         { userId }                                  │
+  │ "cursor-update"     { userId, position, selectionRange, color }│
+  │ "document-reverted" { newContent, newRevision }                │
+  └─────────────────────────────────────────────────────────────────┘
+
+STEP 6.3 — Handle Disconnects / Reconnects
+  io.on("disconnect"):
+    - Do NOT delete operations from DB
+    - Delete Presence entry for this socket
+    - Broadcast "user-left" to room
+
+  io.on("reconnect") (client-side event):
+    - Re-emit "join-document" with last known revision number
+    - Server replays all operations since that revision → client catches up
+    - This handles the offline-edit-then-reconnect scenario (requirement 03)
+
+STEP 6.4 — Offline Edit Merge
+  When client reconnects with pending local ops:
+    1. Client sends all buffered ops with the revision they were based on
+    2. Server transforms each against all concurrent server ops (same as live)
+    3. Server applies and acks each one
+    4. Client receives acks + any concurrent ops and re-converges
+
+────────────────────────────────────────────
+  PHASE 7 — REACT EDITOR INTEGRATION
+  Estimated Time: 3–4 hours
+────────────────────────────────────────────
+
+STEP 7.1 — Slate.js Editor with Socket.IO
+  - Create <Editor> component that takes documentId as prop
+  - On mount: emit "join-document", receive snapshot, initialize Slate value
+  - On Slate onChange: diff previous value vs new value → generate Operation object
+  - Pass operation to client OT engine → if SYNCHRONIZED, emit to server
+
+STEP 7.2 — Applying Remote Operations to Slate
+  On "remote-operation" socket event:
+    - Client OT engine transforms op against local pending ops
+    - Convert transformed op into Slate Transforms (insertText / delete)
+    - Apply to Slate editor using editor.apply() or Transforms.insertText()
+    - Do NOT trigger onChange loop (use a ref flag to suppress)
+
+STEP 7.3 — Document List Page
+  - Fetch GET /api/documents on mount
+  - Show all documents with title, collaborator count, last edited
+  - "New Document" button → POST /api/documents → navigate to /doc/:id
+  - Click document → navigate to /doc/:id
+
+STEP 7.4 — History / Revert UI
+  - Sidebar showing Operation history with timestamps and user names
+  - "Revert to here" button calls POST /api/documents/:id/revert
+  - Show diff between current and target revision
+
+────────────────────────────────────────────
+  PHASE 8 — CONVERGENCE TESTING (requirement 06)
+  Estimated Time: 2–3 hours
+────────────────────────────────────────────
+
+This is the formal proof the brief requires. Write this before you think you're done.
+
+STEP 8.1 — Unit Tests for transform()
+  File: server/src/__tests__/ot.test.js
+
+  Test: "insert vs insert — left wins"
+    baseDoc = "hello world"
+    opA = { type:"insert", position:5, content:" cruel" }   → "hello cruel world"
+    opB = { type:"insert", position:5, content:" beautiful"}→ "hello beautiful world"
+
+    opA' = transform(opA, opB)
+    opB' = transform(opB, opA)
+
+    result1 = apply(apply(baseDoc, opA), opB')
+    result2 = apply(apply(baseDoc, opB), opA')
+
+    assert result1 === result2  ✓  (this is the convergence invariant)
+
+  Test: "delete vs delete — overlapping ranges"
+  Test: "insert vs delete — position inside deleted range"
+  Test: "3-way concurrent edits converge"
+
+STEP 8.2 — Integration Convergence Test
+  Simulate 3 clients all starting at revision 5:
+    clientA.apply(insertOp)
+    clientB.apply(deleteOp)
+    clientC.apply(insertOp2)
+
+  Apply in 6 different orderings (3! permutations).
+  Assert all 6 result in identical final document state.
+
+STEP 8.3 — Reconnect Test
+  Simulate: client goes offline → 3 edits happen by others → client comes back online
+  Assert: client document converges to the same state as the online clients
+
+────────────────────────────────────────────
+  PHASE 9 — STRETCH GOALS
+  Estimated Time: 3–5 hours each
+────────────────────────────────────────────
+
+STRETCH 9.1 — Cursor Presence Indicators
+  - Each connected user gets a random color on join
+  - On every keypress, emit "cursor-update" with { position, selectionRange }
+  - Render colored cursor carets and name labels over the Slate editor
+  - Use CSS absolute positioning anchored to character index → pixel coordinate
+  - Presence expires via MongoDB TTL index if client silently disconnects
+
+STRETCH 9.2 — Structured Document (spreadsheet grid)
+  - Replace plain text content with a 2D array of cells
+  - Operations become: { type:"set-cell", row, col, value }
+  - OT for grids: concurrent edits to different cells never conflict
+  - Concurrent edits to the SAME cell: last-write-wins (simplest), or show conflict
+
+────────────────────────────────────────────
+  PHASE 10 — DEPLOYMENT
+  Estimated Time: 2–3 hours
+────────────────────────────────────────────
+
+STEP 10.1 — Environment Variables
+  server/.env:
+    PORT=5000
+    MONGO_URI=mongodb+srv://<user>:<pass>@cluster.mongodb.net/collab-engine
+    JWT_SECRET=<long-random-string>
+    CLIENT_URL=http://localhost:3000
+
+  client/.env:
+    REACT_APP_API_URL=http://localhost:5000
+    REACT_APP_SOCKET_URL=http://localhost:5000
+
+STEP 10.2 — Deploy Backend (choose one)
+  Option A: Railway.app   → connect GitHub, add env vars, done. Free tier.
+  Option B: Render.com    → free tier, easy Node.js deploy
+  Option C: DigitalOcean  → $5/month droplet, more control
+
+STEP 10.3 — Deploy Frontend
+  Option A: Vercel        → import GitHub repo, auto-deploys on push. Recommended.
+  Option B: Netlify       → similar to Vercel, also excellent
+
+STEP 10.4 — MongoDB Atlas
+  - Free M0 cluster (512MB) — enough for this project
+  - Enable Network Access → Allow from anywhere (0.0.0.0/0) for demo
+  - Create DB user with password
+  - Copy connection string → paste into MONGO_URI
+
+────────────────────────────────────────────────────────────────────────────────
+  SECTION 06 — FOLDER STRUCTURE (FINAL)
+────────────────────────────────────────────────────────────────────────────────
+
+real-time-collab-engine/
+├── client/                          ← React + TypeScript frontend
+│   ├── public/
+│   └── src/
+│       ├── components/
+│       │   ├── Editor.tsx           ← Slate editor + OT hooks
+│       │   ├── DocumentList.tsx
+│       │   ├── Presence.tsx         ← cursor overlays (stretch)
+│       │   └── HistorySidebar.tsx
+│       ├── hooks/
+│       │   ├── useSocket.ts         ← socket.io-client wrapper
+│       │   └── useDocument.ts       ← document state + OT client
+│       ├── ot/
+│       │   └── client.ts            ← client OT state machine
+│       ├── pages/
+│       │   ├── Home.tsx
+│       │   ├── Login.tsx
+│       │   └── Document.tsx
+│       ├── store/
+│       │   └── documentStore.ts
+│       └── App.tsx
+│
+├── server/                          ← Node.js + Express + Socket.IO backend
+│   └── src/
+│       ├── index.js                 ← entry: Express + Socket.IO + DB connect
+│       ├── config/db.js
+│       ├── models/
+│       │   ├── User.js
+│       │   ├── Document.js
+│       │   ├── Operation.js
+│       │   └── Presence.js
+│       ├── routes/
+│       │   ├── auth.js
+│       │   └── documents.js
+│       ├── middleware/
+│       │   └── auth.js              ← JWT verify middleware
+│       ├── sockets/
+│       │   └── docSocket.js         ← all socket event handlers
+│       └── ot/
+│           └── engine.js            ← server-side OT orchestrator
+│
+└── shared/                          ← shared OT core (used by both sides)
+    └── ot/
+        ├── operations.js            ← operation type definitions
+        ├── transform.js             ← THE core transform(op1, op2) function
+        └── apply.js                 ← apply(content, op) → newContent
+
+────────────────────────────────────────────────────────────────────────────────
+  SECTION 07 — SKILLS YOU WILL MASTER
+────────────────────────────────────────────────────────────────────────────────
+
+  ✦  Operational Transformation algorithm (industry interview gold)
+  ✦  Real-time WebSocket architecture at scale
+  ✦  Distributed consistency & eventual convergence proofs
+  ✦  Client state machines for optimistic UI
+  ✦  Edit history and time-travel / revert systems
+  ✦  Offline-first architecture with reconnect sync
+  ✦  TTL-indexed presence systems
+  ✦  Formal convergence testing (property-based mindset)
+
+────────────────────────────────────────────────────────────────────────────────
+  SECTION 08 — ESTIMATED TOTAL BUILD TIME
+────────────────────────────────────────────────────────────────────────────────
+
+  Phase 1  — Scaffolding           1–2 hrs
+  Phase 2  — Data Models           2–3 hrs
+  Phase 3  — Auth                  2–3 hrs
+  Phase 4  — Document CRUD         2–3 hrs
+  Phase 5  — OT Engine             4–6 hrs   ← hardest part, take your time
+  Phase 6  — WebSocket Layer       3–4 hrs
+  Phase 7  — React Integration     3–4 hrs
+  Phase 8  — Convergence Tests     2–3 hrs
+  Phase 9  — Stretch Goals         3–5 hrs
+  Phase 10 — Deployment            2–3 hrs
+  ─────────────────────────────────────────
+  TOTAL (core)                    21–31 hrs  (~3–4 full working days)
+  TOTAL (with stretch)            27–41 hrs  (~4–5 full working days)
+
+────────────────────────────────────────────────────────────────────────────────
+  GOOD LUCK — YOU ARE BUILDING SOMETHING MOST ENGINEERS NEVER ATTEMPT.
+================================================================================
